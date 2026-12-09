@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date as calendar_date
 import json
 from pathlib import Path
 import subprocess
@@ -277,6 +278,26 @@ class HealthArchiveTests(unittest.TestCase):
 
         error = self.call("query", {"member": "合成甲", "mode": "list"}, succeeds=False)
         self.assertEqual(error["error"]["code"], "invalid_input")
+
+    def test_remember_always_records_recorded_date_and_remains_legacy_compatible(self):
+        today = calendar_date.today().isoformat()
+        undated = self.remember(kind="肠鸣", fact="近期反复饭后肠鸣")
+        self.assertIsNone(undated["date"])
+        self.assertEqual(undated["recorded_date"], today)
+
+        listed = self.query(kind="肠鸣", mode="list")["records"][0]
+        self.assertEqual(listed["recorded_date"], today)
+        counted = self.query(kind="肠鸣", mode="count")
+        self.assertEqual(counted["references"][0]["recorded_date"], today)
+
+        # 旧档案缺少 recorded_date 字段时仍可正常读取，后续更新自动补齐记录日期
+        content = self.archive.read_text(encoding="utf-8")
+        legacy = content.replace(f'      "recorded_date": "{today}",\n', "")
+        self.archive.write_text(legacy, encoding="utf-8")
+        legacy_record = self.query(kind="肠鸣", mode="list")["records"][0]
+        self.assertIsNone(legacy_record["recorded_date"])
+        updated = self.remember(kind="肠鸣", fact="补充：饭后半小时明显", event_id=undated["event_id"])
+        self.assertEqual(updated["recorded_date"], today)
 
     def test_invalid_payloads_fail_without_adding_records(self):
         self.remember(fact="已有合成记录", date="2026-06-01")

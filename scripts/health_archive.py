@@ -51,6 +51,7 @@ class Event:
     facts: list[Fact]
     history: list[Fact] = field(default_factory=list)
     time: str | None = None
+    recorded_date: str | None = None
     merged_event_ids: list[str] = field(default_factory=list)
     distinct_writes: dict[str, str] = field(default_factory=dict)
 
@@ -236,12 +237,13 @@ def dates_match_facts(date: str | None, facts: list[Fact]) -> bool:
 def parse_event(value: object) -> Event:
     data = check_fields(
         value, {"event_id", "kind", "date", "pending", "facts", "history"},
-        {"time", "merged_event_ids", "distinct_writes"},
+        {"time", "recorded_date", "merged_event_ids", "distinct_writes"},
     )
     kind = text_field(data["kind"], "kind", single_line=True)
     facts = parse_facts(data["facts"])
     date = date_field(data["date"], "date")
     time = time_field(data.get("time"))
+    recorded_date = date_field(data.get("recorded_date"), "recorded_date")
     if kind != data["kind"] or not facts:
         raise ValueError("档案内的事件需要有效类型和至少一条现行事实。")
     if not dates_match_facts(date, facts):
@@ -260,7 +262,8 @@ def parse_event(value: object) -> Event:
         raise ValueError("档案内的独立事件写入编号无效。")
     return Event(
         event_id_field(data["event_id"]), normalized_kind(kind), date, bool_field(data["pending"], "pending"),
-        facts, parse_facts(data["history"]), time, [event_id_field(item) for item in merged_event_ids], distinct_writes,
+        facts, parse_facts(data["history"]), time, recorded_date,
+        [event_id_field(item) for item in merged_event_ids], distinct_writes,
     )
 
 
@@ -384,6 +387,8 @@ def update_event(event: Event, fact: Fact, payload: dict) -> str:
             action = "updated"
     if not dates_match_facts(event.date, event.facts):
         raise ArchiveError("fact_date_conflict", "请核对更正的发生日期与保留事实的日期。")
+    if event.recorded_date is None and action != "unchanged":
+        event.recorded_date = calendar_date.today().isoformat()
     return action
 
 
@@ -411,6 +416,7 @@ def mutate(path: Path, command: str, payload: dict) -> dict:
             "event_id": event.event_id,
             "date": event.date,
             "time": event.time,
+            "recorded_date": event.recorded_date,
             "pending": event.pending,
             "action": action,
         }
@@ -473,7 +479,8 @@ def remember_event(archive: Archive, member: str, kind: str, payload: dict) -> t
     ):
         raise ArchiveError("event_id_conflict", "未能分配唯一事件编号，请重试。")
     event = Event(
-        event_id, kind, date, payload.get("pending", False) or uncertain, [fact], time=time, distinct_writes=receipt,
+        event_id, kind, date, payload.get("pending", False) or uncertain, [fact],
+        time=time, recorded_date=calendar_date.today().isoformat(), distinct_writes=receipt,
     )
     events.append(event)
     return event, "created"
@@ -494,6 +501,8 @@ def merge_events(events: list[Event], kind: str, payload: dict) -> tuple[Event, 
         target.date = duplicate.date
     if target.date == duplicate.date and target.time is None:
         target.time = duplicate.time
+    recorded_dates = [d for d in (target.recorded_date, duplicate.recorded_date) if d is not None]
+    target.recorded_date = min(recorded_dates) if recorded_dates else calendar_date.today().isoformat()
     target.facts.extend(additions)
     target.history = list(dict.fromkeys([*target.history, *duplicate.history]))
     target.merged_event_ids.extend([duplicate.event_id, *duplicate.merged_event_ids])
@@ -513,6 +522,7 @@ def reference(event: Event) -> dict:
     return {
         "event_id": event.event_id,
         "date": event.date,
+        "recorded_date": event.recorded_date,
         "source": fact.source[:MAX_REFERENCE_SOURCE_LENGTH],
         "source_date": fact.date,
         "source_truncated": len(fact.source) > MAX_REFERENCE_SOURCE_LENGTH,
@@ -525,6 +535,7 @@ def record(event: Event, include_history: bool) -> dict:
         "kind": event.kind,
         "date": event.date,
         "time": event.time,
+        "recorded_date": event.recorded_date,
         "pending": event.pending,
         "facts": [asdict(fact) for fact in event.facts],
     }

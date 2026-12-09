@@ -6,3 +6,9 @@ dependencies = [
     "mcp>=2,<3",
     "pydantic>=2,<3",
 ]
+
+[project.optional-dependencies]
+slack = [
+    "aiohttp>=3.12,<4",
+    "slack-sdk>=3.36,<4",
+]
