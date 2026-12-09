@@ -52,6 +52,23 @@ class HealthArchiveTests(unittest.TestCase):
         self.assertEqual(self.query()["count"], 2)
         self.assertEqual(self.query(mode="latest")["same_date_count"], 2)
 
+    def test_latest_uses_known_onset_and_reports_uncertain_same_day_candidates(self):
+        evening = self.remember(fact="晚上发作", date="2026-03-06", time="22:00")
+        self.remember(fact="补记早上另一次发作", date="2026-03-06", time="08:00", distinct=True)
+
+        latest = self.query(mode="latest")
+        self.assertEqual(latest["record"]["event_id"], evening["event_id"])
+        self.assertEqual(latest["record"]["time"], "22:00")
+
+        unspecified = self.remember(fact="当天另外一次发作", date="2026-03-06", distinct=True)
+        latest = self.query(mode="latest")
+        self.assertIsNone(latest["record"])
+        self.assertEqual(latest["same_date_count"], 3)
+        self.assertEqual(
+            {event["event_id"] for event in latest["candidates"]},
+            {evening["event_id"], unspecified["event_id"]},
+        )
+
     def test_an_identical_write_is_reused_and_an_unclear_episode_stays_pending(self):
         event = self.remember(fact="午后头痛", date="2026-04-10")
         retry = self.remember(fact="午后头痛", date="2026-04-10")
@@ -61,6 +78,26 @@ class HealthArchiveTests(unittest.TestCase):
         self.assertTrue(uncertain["pending"])
         summary = self.query()
         self.assertEqual((summary["count"], summary["pending_count"]), (1, 1))
+
+    def test_distinct_write_retries_are_idempotent_with_or_without_a_write_id(self):
+        fields = {"fact": "明确的另一回合成发作", "date": "2026-04-10", "distinct": True}
+        first = self.remember(**fields)
+        self.assertEqual(self.remember(**fields)["event_id"], first["event_id"])
+
+        separate = self.remember(**fields, write_id="synthetic-separate-episode")
+        self.assertNotEqual(separate["event_id"], first["event_id"])
+        self.remember(event_id=separate["event_id"], fact="更正后的合成描述", replace=True, time="12:30")
+        retry = self.remember(**fields, write_id="synthetic-separate-episode")
+        self.assertEqual((retry["event_id"], retry["action"]), (separate["event_id"], "unchanged"))
+        self.assertEqual(self.remember(**fields)["event_id"], first["event_id"])
+        self.assertEqual(self.query()["count"], 2)
+
+        conflict = self.call("remember", fields | {
+            "fact": "不同合成情况", "member": "合成甲", "kind": "头痛", "source": "合成自述",
+            "write_id": "synthetic-separate-episode",
+        }, succeeds=False)
+        self.assertEqual(conflict["error"]["code"], "write_conflict")
+        self.assertEqual(self.query()["count"], 2)
 
     def test_count_returns_an_inclusive_date_range_and_bounded_sources(self):
         for day in range(1, 8):
@@ -115,7 +152,7 @@ class HealthArchiveTests(unittest.TestCase):
         self.remember(**correction)
         self.remember(**correction)
 
-        current = self.query(mode="latest")["record"]
+        current = self.query(mode="latest", include_history=True)["record"]
         self.assertEqual(current["event_id"], event["event_id"])
         self.assertEqual(current["date"], "2026-06-10")
         self.assertEqual(current["facts"], [{"fact": "合成更正描述", "source": "合成复核报告", "date": None}])
@@ -124,6 +161,63 @@ class HealthArchiveTests(unittest.TestCase):
             [{"fact": "合成旧描述", "source": "合成自述", "date": "2026-06-10"}],
         )
         self.assertEqual(self.query(keyword="旧描述")["count"], 0)
+
+    def test_targeted_correction_keeps_unaffected_facts_and_requires_history_opt_in(self):
+        saved = self.remember(fact="开始时的合成症状", source="合成报告", date="2026-06-10")
+        event_id = saved["event_id"]
+        self.remember(
+            event_id=event_id, fact="次日仍有合成症状", source="合成代述", date="2026-06-11"
+        )
+        old, unchanged = self.query(mode="latest")["record"]["facts"]
+
+        correction = {
+            "event_id": event_id, "replace": True, "previous_fact": old,
+            "fact": "核对后的合成症状", "source": "合成复核报告",
+        }
+        self.remember(**correction)
+        self.assertEqual(self.remember(**correction)["action"], "unchanged")
+        latest = self.query(mode="latest")["record"]
+        self.assertNotIn("history", latest)
+        self.assertEqual(latest["date"], "2026-06-10")
+        self.assertEqual(latest["facts"], [
+            {"fact": "核对后的合成症状", "source": "合成复核报告", "date": "2026-06-10"},
+            unchanged,
+        ])
+        self.assertNotIn("history", self.query(mode="list")["records"][0])
+        self.assertEqual(self.query(mode="list", include_history=True)["records"][0]["history"], [old])
+
+    def test_confirmed_duplicate_merges_into_existing_episode_with_its_sources(self):
+        saved = self.remember(fact="明确的合成发作", source="合成自述", date="2026-06-10")
+        pending = self.remember(
+            fact="待核对的合成描述", source="合成代述", date="2026-06-10", time="09:20", pending=True
+        )
+        self.remember(
+            fact="合成补述", source="合成报告", date="2026-06-11", event_id=pending["event_id"]
+        )
+        summary = self.query()
+        self.assertEqual((summary["count"], summary["pending_count"]), (1, 1))
+
+        payload = {
+            "member": "合成甲", "kind": "头疼",
+            "event_id": saved["event_id"], "merge_event_id": pending["event_id"],
+        }
+        self.assertEqual(self.call("merge", payload)["action"], "merged")
+        self.assertEqual(self.call("merge", payload)["action"], "unchanged")
+        summary = self.query()
+        self.assertEqual((summary["count"], summary["pending_count"]), (1, 0))
+        current = self.query(mode="latest", include_history=True)["record"]
+        self.assertEqual(current["event_id"], saved["event_id"])
+        self.assertEqual(current["time"], "09:20")
+        self.assertEqual(current["merged_event_ids"], [pending["event_id"]])
+        self.assertEqual(current["facts"], [
+            {"fact": "明确的合成发作", "source": "合成自述", "date": "2026-06-10"},
+            {"fact": "待核对的合成描述", "source": "合成代述", "date": "2026-06-10"},
+            {"fact": "合成补述", "source": "合成报告", "date": "2026-06-11"},
+        ])
+        retry = self.remember(
+            fact="合成补述", source="合成报告", date="2026-06-11", event_id=pending["event_id"]
+        )
+        self.assertEqual((retry["event_id"], retry["action"]), (saved["event_id"], "unchanged"))
 
     def test_concurrent_sessions_keep_every_distinct_write(self):
         barrier = Barrier(16)
@@ -153,6 +247,36 @@ class HealthArchiveTests(unittest.TestCase):
         self.assertEqual(self.call("members")["members"], ["合成甲Ａ", "合成乙"])
         events = self.query(member="合成乙", mode="list")["records"]
         self.assertEqual([fact["fact"] for fact in events[0]["facts"]], ["合成乙的发作"])
+
+    def test_unicode_kind_can_be_read_after_write_and_in_the_legacy_form(self):
+        original_kind = "\u0399\u0344"
+        saved = self.remember(kind=original_kind, fact="合成类型的事实", date="2026-06-01")
+        self.assertEqual(self.query(kind=original_kind, mode="latest")["record"]["event_id"], saved["event_id"])
+
+        content = self.archive.read_text(encoding="utf-8")
+        legacy = content.replace(f'"kind": "{saved["kind"]}"', '"kind": "\u03ca\u0301"')
+        self.archive.write_text(legacy, encoding="utf-8")
+        self.assertEqual(self.query(kind=original_kind)["count"], 1)
+
+    def test_keyword_lookup_discovers_records_without_a_known_kind(self):
+        pollen = self.remember(kind="过敏情况", fact="接触花粉后出现合成红疹", date="2026-03-04")
+        lab = self.remember(kind="花粉检查", fact="合成结果", date="2026-04-04")
+        self.remember(member="合成乙", kind="过敏情况", fact="其他成员的花粉记录", date="2026-05-04")
+        self.remember(kind="用药变化", fact="无关合成用药变化", date="2026-06-04")
+
+        result = self.call("query", {"member": "合成甲", "mode": "list", "keyword": "花粉", "limit": 1})
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(
+            [(record["event_id"], record["kind"]) for record in result["records"]],
+            [(lab["event_id"], "花粉检查")],
+        )
+        result = self.call(
+            "query", {"member": "合成甲", "mode": "list", "keyword": "花粉", "end": "2026-04-01"}
+        )
+        self.assertEqual([record["event_id"] for record in result["records"]], [pollen["event_id"]])
+
+        error = self.call("query", {"member": "合成甲", "mode": "list"}, succeeds=False)
+        self.assertEqual(error["error"]["code"], "invalid_input")
 
     def test_invalid_payloads_fail_without_adding_records(self):
         self.remember(fact="已有合成记录", date="2026-06-01")

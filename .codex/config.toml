@@ -1,3 +1,6 @@
+[features]
+multi_agent_v2 = true
+
 [mcp_servers.healthcare]
 command = "uv"
 args = ["run", "--locked", "python", "scripts/healthcare_mcp.py"]

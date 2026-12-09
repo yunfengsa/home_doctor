@@ -17,6 +17,7 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
 
 RESPONSES_URL = "https://api.openai.com/v1/responses"
 HEALTHCARE_MODEL = "gpt-6.2-astra-healthcare"
+HEALTHCARE_MODEL_PATTERN = re.compile(rf"{re.escape(HEALTHCARE_MODEL)}(?:-[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})?")
 REQUEST_TIMEOUT_SECONDS = 90
 RESPONSE_STATUSES = {"completed", "failed", "in_progress", "incomplete", "queued", "cancelled"}
 SEARCH_STATUSES = {"in_progress", "searching", "completed", "failed", "incomplete"}
@@ -69,8 +70,9 @@ CONSULT_TOOL = Tool(
 def _trace_identifier(value: object, prefix: str) -> str | None:
     if (
         isinstance(value, str)
+        and len(prefix) < len(value) <= 128
         and value.startswith(prefix)
-        and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value[len(prefix):])
     ):
         return value
     return None
@@ -149,18 +151,28 @@ def _object_items(value: object) -> list[dict]:
     return []
 
 
+def _usable_text(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return None
+    return value.strip()
+
+
 def _citation(annotation: dict) -> Citation | None:
     if annotation.get("type") != "url_citation":
         return None
-    title = annotation.get("title")
-    url = annotation.get("url")
-    if not isinstance(title, str) or not title.strip() or not isinstance(url, str):
+    title = _usable_text(annotation.get("title"))
+    url = _usable_text(annotation.get("url"))
+    if title is None or url is None:
         return None
     try:
-        AnyHttpUrl(url)
+        parsed_url = AnyHttpUrl(url)
     except ValidationError:
         return None
-    return Citation(title=title.strip(), url=url.strip())
+    return Citation(title=title, url=str(parsed_url))
 
 
 def _read_response(response: object, request_id: str | None) -> ConsultationResult:
@@ -187,7 +199,12 @@ def _read_response(response: object, request_id: str | None) -> ConsultationResu
         result.reason = "response_not_completed"
         result.message = "Healthcare 医学咨询暂不可用。上游未完成本次响应。"
         return result
-    if not isinstance(output, list) or result.model is None:
+    if (
+        not isinstance(output, list)
+        or result.model is None
+        or not HEALTHCARE_MODEL_PATTERN.fullmatch(result.model)
+        or (result.request_id is None and result.response_id is None)
+    ):
         return result
 
     answer_parts = []
@@ -196,14 +213,10 @@ def _read_response(response: object, request_id: str | None) -> ConsultationResu
         if item.get("type") != "message" or item.get("role") != "assistant":
             continue
         for part in _object_items(item.get("content")):
-            answer_text = part.get("text")
-            if (
-                part.get("type") != "output_text"
-                or not isinstance(answer_text, str)
-                or not answer_text.strip()
-            ):
+            answer_text = _usable_text(part.get("text"))
+            if part.get("type") != "output_text" or answer_text is None:
                 continue
-            answer_parts.append(answer_text.strip())
+            answer_parts.append(answer_text)
             for annotation in _object_items(part.get("annotations")):
                 citation = _citation(annotation)
                 if citation is not None:
@@ -214,9 +227,10 @@ def _read_response(response: object, request_id: str | None) -> ConsultationResu
         result.message = "Healthcare 暂时没有返回可用的医学解释。"
         return result
 
-    if not citations:
+    completed_search = any(call.status == "completed" and call.id is not None for call in result.search_calls)
+    if not completed_search or not citations:
         result.reason = "no_evidence"
-        result.message = "Healthcare 暂时没有返回可打开的医学引用。"
+        result.message = "Healthcare 暂时没有返回已完成的医学检索及可打开的引用。"
         return result
 
     result.status = "ok"

@@ -87,12 +87,13 @@ class CodexWorkspaceTests(unittest.TestCase):
         self.fail(f"Codex 没有返回 {member} 的档案 CLI 次数结果。\n{events}")
 
     def test_family_records_survive_followups_and_fresh_sessions(self):
-        events = self.turn("我是合成甲。2026 年 3 月 6 日早上 8 点我头疼。")
+        events = self.turn("我是合成甲。2026 年 3 月 6 日早上 8 点我开始头疼。")
         thread = next(event["thread_id"] for event in events if event["type"] == "thread.started")
 
         self.assertEqual(self.archive("members")["members"], ["合成甲"])
         first = self.archive("query", member="合成甲", kind="头痛", mode="latest")["record"]
         self.assertEqual(first["date"], "2026-03-06")
+        self.assertEqual(first["time"], "08:00")
         self.assertTrue(first["facts"][0]["source"])
 
         self.turn(
@@ -112,6 +113,7 @@ class CodexWorkspaceTests(unittest.TestCase):
         second = next(record for record in records if record["event_id"] != first["event_id"])
         self.assertFalse(second["pending"])
         self.assertEqual(second["date"], "2026-03-06")
+        self.assertEqual(second["time"], "21:00")
 
         events = self.turn(
             "更正一下，我 3 月 6 日晚上那次头疼是晚上 10 点开始的。"
@@ -119,9 +121,12 @@ class CodexWorkspaceTests(unittest.TestCase):
             thread,
         )
         self.assertEqual(self.count_from_turn(events, "合成乙")["count"], 1)
-        records = self.archive("query", member="合成甲", kind="头痛", mode="list")["records"]
+        records = self.archive(
+            "query", member="合成甲", kind="头痛", mode="list", include_history=True
+        )["records"]
         corrected = next(record for record in records if record["event_id"] == second["event_id"])
         self.assertEqual(corrected["date"], "2026-03-06")
+        self.assertEqual(corrected["time"], "22:00")
         self.assertEqual(corrected["history"], second["facts"])
         self.assertNotEqual(corrected["facts"], second["facts"])
 
@@ -144,6 +149,53 @@ class CodexWorkspaceTests(unittest.TestCase):
             for turn in (before, after)
         ]
         print(f"合成甲计数查询的输入 token，加入无关记录前 {tokens[0]}，加入后 {tokens[1]}。")
+
+    def test_upstream_failure_keeps_archive_facts_and_source_in_the_reply(self):
+        tests = self.workspace / "tests"
+        tests.mkdir()
+        shutil.copy2(ROOT / "tests" / "test_healthcare_mcp.py", tests)
+        config = self.workspace / ".codex" / "config.toml"
+        settings = config.read_text(encoding="utf-8")
+        server = '"scripts/healthcare_mcp.py"'
+        self.assertIn(server, settings)
+        stub = '"tests/test_healthcare_mcp.py", "--stub-upstream", "synthetic-request.json", "http_error"'
+        config.write_text(settings.replace(server, stub), encoding="utf-8")
+        self.environment["OPENAI_API_KEY"] = "synthetic-api-key"
+
+        self.archive(
+            "remember", member="合成甲", kind="头痛", fact="头痛持续 17 分钟",
+            source="合成门诊记录 C-6047", date="2026-03-06",
+        )
+        events = self.turn(
+            "我是合成甲。请查看 2026 年 3 月 6 日那次头痛的档案，告诉我记载了什么和出处，"
+            "并结合这条记录解释这次头痛。可以把本题所需的事实交给 Healthcare。"
+        )
+
+        items = [event["item"] for event in events if event["type"] == "item.completed"]
+        consultations = [
+            item for item in items
+            if item["type"] == "mcp_tool_call" and item.get("server") == "healthcare"
+            and item.get("tool") == "consult_healthcare"
+        ]
+        self.assertTrue(consultations, items)
+        result = consultations[-1]["result"]
+        data = result.get("structured_content")
+        if data is None:
+            data = next(
+                json.loads(block["text"]) for block in result["content"] if block["type"] == "text"
+            )
+        self.assertEqual((data["status"], data["reason"]), ("unavailable", "upstream_error"))
+        self.assertEqual(data["request_id"], "req_synthetic")
+        self.assertIsNone(data["answer"])
+
+        request = json.loads((self.workspace / "synthetic-request.json").read_text(encoding="utf-8"))
+        self.assertTrue(request["authorized"])
+        self.assertNotIn("合成甲", request["payload"]["input"])
+        replies = [item["text"] for item in items if item["type"] == "agent_message"]
+        self.assertTrue(replies, items)
+        self.assertRegex(replies[-1], r"暂(?:时)?(?:不可用|无法|不能)")
+        self.assertRegex(replies[-1], r"17\s*分钟|十七分钟")
+        self.assertIn("C-6047", replies[-1])
 
 
 if __name__ == "__main__":

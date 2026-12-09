@@ -6,6 +6,7 @@ import argparse
 from dataclasses import asdict, dataclass, field
 from datetime import date as calendar_date
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -24,9 +25,14 @@ DATA_HEADER = "\n\n```json\n"
 DATA_FOOTER = "\n```"
 MARKDOWN_ESCAPES = str.maketrans({char: f"&#{ord(char)};" for char in "\\`[]*_<>&#~"})
 MAX_COUNT_REFERENCES = 3
+MAX_LATEST_CANDIDATES = 10
+MAX_KEYWORD_RESULTS = 10
 MAX_REFERENCE_SOURCE_LENGTH = 120
 DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+TIME_PATTERN = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 EVENT_ID_PATTERN = re.compile(r"evt-[0-9a-f]{32}")
+WRITE_ID_PATTERN = re.compile(r"[a-zA-Z0-9_-]{1,128}")
+FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,9 @@ class Event:
     pending: bool
     facts: list[Fact]
     history: list[Fact] = field(default_factory=list)
+    time: str | None = None
+    merged_event_ids: list[str] = field(default_factory=list)
+    distinct_writes: dict[str, str] = field(default_factory=dict)
 
 
 Archive = dict[str, list[Event]]
@@ -60,7 +69,7 @@ def normalized(text: str) -> str:
 
 
 def normalized_kind(text: str) -> str:
-    kind = normalized(text)
+    kind = unicodedata.normalize("NFKC", normalized(text))
     return {"头疼": "头痛"}.get(kind, kind)
 
 
@@ -108,6 +117,12 @@ def date_field(value: object, name: str) -> str | None:
     raise ValueError(f"{name} 需要有效的 YYYY-MM-DD 日期或 null。")
 
 
+def time_field(value: object) -> str | None:
+    if value is None or (isinstance(value, str) and TIME_PATTERN.fullmatch(value)):
+        return value
+    raise ValueError("time 需要有效的 HH:MM 时刻或 null。")
+
+
 def event_id_field(value: object) -> str:
     if not isinstance(value, str) or EVENT_ID_PATTERN.fullmatch(value) is None:
         raise ValueError("event_id 需要档案返回的完整事件编号。")
@@ -122,12 +137,17 @@ def bool_field(value: object, name: str) -> bool:
 
 def check_remember_fields(value: object) -> dict:
     payload = check_fields(
-        value, {"member", "kind", "fact", "source"}, {"date", "event_id", "pending", "replace", "distinct"}
+        value, {"member", "kind", "fact", "source"},
+        {"date", "time", "event_id", "pending", "replace", "previous_fact", "distinct", "write_id"},
     )
     for name in ("fact", "source"):
         payload[name] = text_field(payload[name], name)
     if "date" in payload:
         payload["date"] = date_field(payload["date"], "date")
+    if "time" in payload:
+        payload["time"] = time_field(payload["time"])
+    if payload.get("time") and "event_id" not in payload and not payload.get("date"):
+        raise ValueError("记录开始时刻需要明确的发生日期。")
     if "event_id" in payload:
         payload["event_id"] = event_id_field(payload["event_id"])
     for name in ("pending", "replace", "distinct"):
@@ -135,13 +155,23 @@ def check_remember_fields(value: object) -> dict:
             bool_field(payload[name], name)
     if payload.get("replace") and "event_id" not in payload:
         raise ValueError("更正记录需要指定 event_id。")
+    if "previous_fact" in payload:
+        if not payload.get("replace"):
+            raise ValueError("previous_fact 用于 replace 更正。")
+        payload["previous_fact"] = parse_fact(payload["previous_fact"])
     if payload.get("distinct") and ("event_id" in payload or payload.get("pending")):
         raise ValueError("distinct 用于新增已明确独立的事件。")
+    if "write_id" in payload:
+        write_id = payload["write_id"]
+        if not payload.get("distinct") or not isinstance(write_id, str) or not WRITE_ID_PATTERN.fullmatch(write_id):
+            raise ValueError("write_id 用于 distinct 写入，需要 1 至 128 位字母、数字、下划线或连字符。")
     return payload
 
 
 def check_query_fields(value: object) -> dict:
-    payload = check_fields(value, {"member", "kind", "mode"}, {"start", "end", "keyword", "limit"})
+    payload = check_fields(
+        value, {"member", "mode"}, {"kind", "start", "end", "keyword", "limit", "include_history"}
+    )
     if payload["mode"] not in ("count", "latest", "list"):
         raise ValueError("mode 需要为 count、latest 或 list。")
     start = date_field(payload.get("start"), "start")
@@ -150,9 +180,23 @@ def check_query_fields(value: object) -> dict:
         raise ValueError("start 必须早于或等于 end。")
     if "keyword" in payload:
         payload["keyword"] = text_field(payload["keyword"], "keyword")
+    if "kind" not in payload and (payload["mode"] != "list" or "keyword" not in payload):
+        raise ValueError("省略 kind 时需要使用 list 模式并提供 keyword。")
+    if "include_history" in payload and bool_field(payload["include_history"], "include_history"):
+        if payload["mode"] == "count" or "kind" not in payload:
+            raise ValueError("查看更正历史需要指定 kind 并使用 list 或 latest 模式。")
     limit = payload.get("limit", 10)
     if type(limit) is not int or limit < 1:
         raise ValueError("limit 需要正整数。")
+    return payload
+
+
+def check_merge_fields(value: object) -> dict:
+    payload = check_fields(value, {"member", "kind", "event_id", "merge_event_id"})
+    for name in ("event_id", "merge_event_id"):
+        payload[name] = event_id_field(payload[name])
+    if payload["event_id"] == payload["merge_event_id"]:
+        raise ValueError("合并需要两个不同的事件编号。")
     return payload
 
 
@@ -162,38 +206,61 @@ def read_payload(command: str) -> dict:
     except (ValueError, RecursionError):
         raise ArchiveError("invalid_input", "请输入有效且字段不重复的 JSON 对象。") from None
     try:
-        payload = check_remember_fields(value) if command == "remember" else check_query_fields(value)
+        validate = {"remember": check_remember_fields, "merge": check_merge_fields, "query": check_query_fields}
+        payload = validate[command](value)
         for name in ("member", "kind"):
-            payload[name] = text_field(payload[name], name, single_line=True)
+            if name in payload:
+                payload[name] = text_field(payload[name], name, single_line=True)
         return payload
     except ValueError as error:
         raise ArchiveError("invalid_input", str(error)) from None
 
 
+def parse_fact(value: object) -> Fact:
+    data = check_fields(value, {"fact", "source", "date"})
+    for name in ("fact", "source"):
+        text_field(data[name], name)
+    return Fact(data["fact"], data["source"], date_field(data["date"], "date"))
+
+
 def parse_facts(values: object) -> list[Fact]:
     if not isinstance(values, list):
         raise ValueError("档案内的事实需要是列表。")
-    facts = []
-    for value in values:
-        data = check_fields(value, {"fact", "source", "date"})
-        for name in ("fact", "source"):
-            text_field(data[name], name)
-        facts.append(Fact(data["fact"], data["source"], date_field(data["date"], "date")))
-    return facts
+    return [parse_fact(value) for value in values]
+
+
+def dates_match_facts(date: str | None, facts: list[Fact]) -> bool:
+    return all(fact.date is None or (date is not None and date <= fact.date) for fact in facts)
 
 
 def parse_event(value: object) -> Event:
-    data = check_fields(value, {"event_id", "kind", "date", "pending", "facts", "history"})
+    data = check_fields(
+        value, {"event_id", "kind", "date", "pending", "facts", "history"},
+        {"time", "merged_event_ids", "distinct_writes"},
+    )
     kind = text_field(data["kind"], "kind", single_line=True)
     facts = parse_facts(data["facts"])
     date = date_field(data["date"], "date")
-    if kind != data["kind"] or normalized_kind(kind) != kind or not facts:
-        raise ValueError("档案内的事件需要归一化类型和至少一条现行事实。")
-    if any(fact.date is not None and (date is None or date > fact.date) for fact in facts):
+    time = time_field(data.get("time"))
+    if kind != data["kind"] or not facts:
+        raise ValueError("档案内的事件需要有效类型和至少一条现行事实。")
+    if not dates_match_facts(date, facts):
         raise ValueError("档案内的发生日期与现行事实的日期不一致。")
+    if time is not None and date is None:
+        raise ValueError("档案内的开始时刻需要对应的发生日期。")
+    merged_event_ids = data.get("merged_event_ids", [])
+    if not isinstance(merged_event_ids, list):
+        raise ValueError("档案内已归并的事件编号需要是列表。")
+    distinct_writes = data.get("distinct_writes", {})
+    if not isinstance(distinct_writes, dict) or any(
+        not isinstance(digest, str) or not FINGERPRINT_PATTERN.fullmatch(digest)
+        or (not WRITE_ID_PATTERN.fullmatch(key) and key != f"implicit:{digest}")
+        for key, digest in distinct_writes.items()
+    ):
+        raise ValueError("档案内的独立事件写入编号无效。")
     return Event(
-        event_id_field(data["event_id"]), kind, date, bool_field(data["pending"], "pending"),
-        facts, parse_facts(data["history"]),
+        event_id_field(data["event_id"]), normalized_kind(kind), date, bool_field(data["pending"], "pending"),
+        facts, parse_facts(data["history"]), time, [event_id_field(item) for item in merged_event_ids], distinct_writes,
     )
 
 
@@ -204,6 +271,7 @@ def parse_archive(content: str) -> Archive:
     archive: Archive = {}
     member_keys: set[str] = set()
     event_ids: set[str] = set()
+    write_ids: set[str] = set()
     for section in sections:
         heading, opening, data = section.partition(DATA_HEADER)
         if not opening or not data.endswith(DATA_FOOTER):
@@ -221,9 +289,13 @@ def parse_archive(content: str) -> Archive:
             raise ValueError("家庭成员的事件需要是列表。")
         events = [parse_event(record) for record in block["events"]]
         for event in events:
-            if event.event_id in event_ids:
-                raise ValueError("事件编号重复。")
-            event_ids.add(event.event_id)
+            for event_id in [event.event_id, *event.merged_event_ids]:
+                if event_id in event_ids:
+                    raise ValueError("事件编号重复。")
+                event_ids.add(event_id)
+            if write_ids.intersection(event.distinct_writes):
+                raise ValueError("独立事件的写入编号重复。")
+            write_ids.update(event.distinct_writes)
         archive[member] = events
     return archive
 
@@ -272,12 +344,25 @@ def write_archive(path: Path, archive: Archive) -> None:
 def update_event(event: Event, fact: Fact, payload: dict) -> str:
     action = "unchanged"
     if payload.get("replace", False):
-        if event.facts != [fact]:
+        previous = payload.get("previous_fact")
+        if previous is not None:
+            if previous not in event.facts:
+                if previous in event.history and (fact in event.facts or fact in event.history):
+                    return "unchanged"
+                raise ArchiveError("fact_not_found", "更正目标已变化，请重新核对现行事实。")
+            if fact != previous:
+                index = event.facts.index(previous)
+                event.history.append(previous)
+                event.facts[index:index + 1] = [] if fact in event.facts else [fact]
+                action = "replaced"
+        elif event.facts != [fact]:
             event.history.extend(event.facts)
             event.facts = [fact]
             action = "replaced"
         if "date" in payload and event.date != fact.date:
             event.date = fact.date
+            if event.date is None:
+                event.time = None
             action = "replaced"
     elif fact not in event.history:
         if fact not in event.facts:
@@ -285,15 +370,24 @@ def update_event(event: Event, fact: Fact, payload: dict) -> str:
             action = "updated"
         if fact.date is not None and (event.date is None or fact.date < event.date):
             event.date = fact.date
+            event.time = None
             action = "updated"
+    if "time" in payload:
+        if payload["time"] is not None and (event.date is None or payload.get("date", event.date) != event.date):
+            raise ArchiveError("invalid_input", "开始时刻需要对应事件的发生日期。")
+        if event.time != payload["time"]:
+            event.time = payload["time"]
+            action = "replaced" if payload.get("replace") else "updated"
     if "pending" in payload and event.pending != payload["pending"]:
         event.pending = payload["pending"]
         if action == "unchanged":
             action = "updated"
+    if not dates_match_facts(event.date, event.facts):
+        raise ArchiveError("fact_date_conflict", "请核对更正的发生日期与保留事实的日期。")
     return action
 
 
-def remember(path: Path, payload: dict) -> dict:
+def mutate(path: Path, command: str, payload: dict) -> dict:
     path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
     lock_path = path.with_name(f".{path.name}.lock")
     # 锁单独保留，避免原子替换档案后锁仍指向旧文件。
@@ -302,55 +396,110 @@ def remember(path: Path, payload: dict) -> dict:
         if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
             raise ArchiveError("archive_io", "无法锁定健康档案。")
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return remember_locked(path, payload)
+        archive = read_archive(path)
+        member = find_member(archive, payload["member"]) or payload["member"]
+        kind = normalized_kind(payload["kind"])
+        if command == "merge":
+            event, action = merge_events(archive.get(member, []), kind, payload)
+        else:
+            event, action = remember_event(archive, member, kind, payload)
+        if action != "unchanged":
+            write_archive(path, archive)
+        return {
+            "member": member,
+            "kind": kind,
+            "event_id": event.event_id,
+            "date": event.date,
+            "time": event.time,
+            "pending": event.pending,
+            "action": action,
+        }
 
 
-def remember_locked(path: Path, payload: dict) -> dict:
-    archive = read_archive(path)
-    member = find_member(archive, payload["member"]) or payload["member"]
+def find_event(events: list[Event], event_id: str) -> Event:
+    for event in events:
+        if event_id == event.event_id or event_id in event.merged_event_ids:
+            return event
+    raise ArchiveError("event_not_found", "该成员和类型下找不到指定的事件编号。")
+
+
+def remember_event(archive: Archive, member: str, kind: str, payload: dict) -> tuple[Event, str]:
     events = archive.setdefault(member, [])
-    kind = normalized_kind(payload["kind"])
     date = payload.get("date")
-    fact = Fact(payload["fact"], payload["source"], date)
+    previous = payload.get("previous_fact")
+    fact = Fact(payload["fact"], payload["source"], payload.get("date", previous.date if previous else None))
     event_id = payload.get("event_id")
     related = [event for event in events if event.kind == kind]
     if event_id:
-        event = next((event for event in related if event.event_id == event_id), None)
-        if event is None:
-            raise ArchiveError("event_not_found", "该成员和类型下找不到指定的事件编号。")
-        action = update_event(event, fact, payload)
-    else:
-        distinct = payload.get("distinct", False)
-        matches = [] if distinct else [
-            event for event in related if fact in event.facts or fact in event.history
-        ]
-        if len(matches) > 1:
-            raise ArchiveError("ambiguous_event", "有多条匹配事件，请核对完整事件编号。")
-        if matches:
-            event = matches[0]
-            action = "unchanged"
-        else:
-            uncertain = not distinct and any(
-                date is None or existing.date is None or date == existing.date
-                or any(item.date == date for item in existing.facts)
-                for existing in related
-            )
-            event_id = f"evt-{uuid4().hex}"
-            if any(item.event_id == event_id for member_events in archive.values() for item in member_events):
-                raise ArchiveError("event_id_conflict", "未能分配唯一事件编号，请重试。")
-            event = Event(event_id, kind, date, payload.get("pending", False) or uncertain, [fact])
-            events.append(event)
-            action = "created"
-    if action != "unchanged":
-        write_archive(path, archive)
-    return {
-        "member": member,
-        "kind": kind,
-        "event_id": event.event_id,
-        "date": event.date,
-        "pending": event.pending,
-        "action": action,
-    }
+        event = find_event(related, event_id)
+        return event, update_event(event, fact, payload)
+
+    distinct = payload.get("distinct", False)
+    time = payload.get("time")
+    write_id = payload.get("write_id")
+    receipt = {}
+    if distinct:
+        data = json.dumps([member, kind, fact.fact, fact.source, date, time], ensure_ascii=False)
+        digest = sha256(data.encode("utf-8")).hexdigest()
+        receipt_key = write_id or f"implicit:{digest}"
+        for member_events in archive.values():
+            for event in member_events:
+                previous_digest = event.distinct_writes.get(receipt_key)
+                if previous_digest is not None:
+                    if previous_digest != digest:
+                        raise ArchiveError("write_conflict", "该 write_id 已用于其他独立事件写入。")
+                    return event, "unchanged"
+        receipt[receipt_key] = digest
+
+    matches = [] if write_id else [
+        event for event in related
+        if (fact in event.facts or fact in event.history) and (not distinct or event.time == time)
+    ]
+    if len(matches) > 1:
+        raise ArchiveError("ambiguous_event", "有多条匹配事件，请核对完整事件编号。")
+    if matches:
+        return matches[0], "unchanged"
+
+    uncertain = not distinct and any(
+        date is None or existing.date is None or date == existing.date
+        or any(item.date == date for item in existing.facts)
+        for existing in related
+    )
+    event_id = f"evt-{uuid4().hex}"
+    if any(
+        event_id == item.event_id or event_id in item.merged_event_ids
+        for member_events in archive.values()
+        for item in member_events
+    ):
+        raise ArchiveError("event_id_conflict", "未能分配唯一事件编号，请重试。")
+    event = Event(
+        event_id, kind, date, payload.get("pending", False) or uncertain, [fact], time=time, distinct_writes=receipt,
+    )
+    events.append(event)
+    return event, "created"
+
+
+def merge_events(events: list[Event], kind: str, payload: dict) -> tuple[Event, str]:
+    related = [event for event in events if event.kind == kind]
+    target = find_event(related, payload["event_id"])
+    duplicate = find_event(related, payload["merge_event_id"])
+    if payload["merge_event_id"] in target.merged_event_ids:
+        return target, "unchanged"
+    if target is duplicate or target.pending or not duplicate.pending:
+        raise ArchiveError("invalid_merge", "仅能将待核对事件归并至同一成员和类型下已确认的事件。")
+    additions = [fact for fact in duplicate.facts if fact not in target.facts and fact not in target.history]
+    if not dates_match_facts(target.date or duplicate.date, additions):
+        raise ArchiveError("fact_date_conflict", "合并前请核对已确认的发生日期与待核对事实的日期。")
+    if target.date is None:
+        target.date = duplicate.date
+    if target.date == duplicate.date and target.time is None:
+        target.time = duplicate.time
+    target.facts.extend(additions)
+    target.history = list(dict.fromkeys([*target.history, *duplicate.history]))
+    target.merged_event_ids.extend([duplicate.event_id, *duplicate.merged_event_ids])
+    target.distinct_writes.update(duplicate.distinct_writes)
+    events.remove(duplicate)
+    return target, "merged"
 
 
 def in_date_range(date: str | None, start: str | None, end: str | None) -> bool:
@@ -370,23 +519,41 @@ def reference(event: Event) -> dict:
     }
 
 
+def record(event: Event, include_history: bool) -> dict:
+    result = {
+        "event_id": event.event_id,
+        "kind": event.kind,
+        "date": event.date,
+        "time": event.time,
+        "pending": event.pending,
+        "facts": [asdict(fact) for fact in event.facts],
+    }
+    if include_history:
+        result["history"] = [asdict(fact) for fact in event.history]
+        if event.merged_event_ids:
+            result["merged_event_ids"] = event.merged_event_ids
+    return result
+
+
 def query(path: Path, payload: dict) -> dict:
     archive = read_archive(path)
     member = find_member(archive, payload["member"])
     if member is None:
         raise ArchiveError("member_not_found", "档案中找不到指定的家庭成员。")
-    kind = normalized_kind(payload["kind"])
+    kind = normalized_kind(payload["kind"]) if "kind" in payload else None
     mode = payload["mode"]
     start = payload.get("start")
     end = payload.get("end")
     keyword = normalized(payload.get("keyword", ""))
     limit = payload.get("limit", 10)
+    include_history = payload.get("include_history", False)
     related = [
         event
         for event in archive[member]
-        if event.kind == kind
+        if (kind is None or event.kind == kind)
         and (
             not keyword
+            or (kind is None and normalized_kind(keyword) in event.kind)
             or any(
                 keyword in normalized(fact.fact) or keyword in normalized(fact.source)
                 for fact in event.facts
@@ -394,8 +561,7 @@ def query(path: Path, payload: dict) -> dict:
         )
     ]
     matches = [event for event in related if in_date_range(event.date, start, end)]
-    # 同日事件按写入顺序倒序排列。发生日期未知的事件放在末尾。
-    matches = sorted(reversed(matches), key=lambda event: event.date or "", reverse=True)
+    matches = sorted(reversed(matches), key=lambda event: (event.date or "", event.time or ""), reverse=True)
     confirmed = [event for event in matches if not event.pending]
     pending = [event for event in matches if event.pending]
     dated = [event.date for event in matches if event.date is not None]
@@ -410,11 +576,21 @@ def query(path: Path, payload: dict) -> dict:
         "undated_count": sum(event.date is None for event in related),
     }
     if mode == "latest":
-        latest = next((event for event in confirmed if event.date is not None), None)
-        summary["record"] = asdict(latest) if latest else None
-        summary["same_date_count"] = sum(event.date == latest.date for event in confirmed) if latest else 0
+        latest_date = confirmed[0].date if confirmed else None
+        same_date = [event for event in confirmed if latest_date is not None and event.date == latest_date]
+        latest_time = same_date[0].time if same_date else None
+        possible = [event for event in same_date if event.time is None or event.time == latest_time]
+        summary["record"] = record(possible[0], include_history) if len(possible) == 1 else None
+        summary["same_date_count"] = len(same_date)
+        if len(possible) > 1:
+            summary["candidate_count"] = len(possible)
+            summary["candidates"] = [
+                record(event, include_history) for event in possible[:min(limit, MAX_LATEST_CANDIDATES)]
+            ]
     elif mode == "list":
-        summary["records"] = [asdict(event) for event in matches[:limit]]
+        if kind is None:
+            limit = min(limit, MAX_KEYWORD_RESULTS)
+        summary["records"] = [record(event, include_history) for event in matches[:limit]]
     else:
         reference_limit = min(limit, MAX_COUNT_REFERENCES)
         summary["references"] = [reference(event) for event in confirmed[:reference_limit]]
@@ -425,7 +601,7 @@ def query(path: Path, payload: dict) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, default=DEFAULT_ARCHIVE, help="档案路径")
-    parser.add_argument("command", choices=("members", "remember", "query"))
+    parser.add_argument("command", choices=("members", "remember", "merge", "query"))
     arguments = parser.parse_args()
     archive_path = arguments.archive.expanduser()
     status = 0
@@ -433,8 +609,11 @@ def main() -> int:
         if arguments.command == "members":
             result = {"members": list(read_archive(archive_path))}
         else:
-            operation = remember if arguments.command == "remember" else query
-            result = operation(archive_path, read_payload(arguments.command))
+            payload = read_payload(arguments.command)
+            if arguments.command == "query":
+                result = query(archive_path, payload)
+            else:
+                result = mutate(archive_path, arguments.command, payload)
     except ArchiveError as error:
         result = {"error": {"code": error.code, "message": str(error)}}
         status = 2

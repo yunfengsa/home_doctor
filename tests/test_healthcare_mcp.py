@@ -213,6 +213,41 @@ class HealthcareMcpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["citations"], [])
         self.assertFalse(any(isinstance(block, ResourceLink) for block in result.content))
 
+    async def test_consultation_requires_expected_model_receipt_and_completed_search(self):
+        for case, reason in (
+            ("wrong_model", "invalid_response"),
+            ("invalid_receipt", "invalid_response"),
+            ("incomplete_search", "no_evidence"),
+        ):
+            with self.subTest(case=case):
+                async with Client(self.stub_server(case), read_timeout_seconds=10) as client:
+                    result = await client.call_tool("consult_healthcare", {"question": QUESTION})
+
+                self.assertFalse(result.is_error)
+                data = result.structured_content
+                self.assertEqual((data["status"], data["reason"]), ("unavailable", reason))
+                self.assertIsNone(data["answer"])
+                self.assertEqual(data["citations"], [])
+
+    async def test_malformed_unicode_returns_safe_result_and_normalized_links_are_clickable(self):
+        for case, reason in (("invalid_answer_text", "no_answer"), ("invalid_title", "no_evidence")):
+            with self.subTest(case=case):
+                async with Client(self.stub_server(case), read_timeout_seconds=10) as client:
+                    result = await client.call_tool("consult_healthcare", {"question": QUESTION})
+
+                self.assertFalse(result.is_error)
+                self.assertEqual(result.structured_content["reason"], reason)
+
+        async with Client(self.stub_server("normalized_url"), read_timeout_seconds=10) as client:
+            result = await client.call_tool("consult_healthcare", {"question": QUESTION})
+
+        self.assertFalse(result.is_error)
+        self.assertEqual(result.structured_content["status"], "ok")
+        self.assertIsNone(result.structured_content["request_id"])
+        self.assertEqual(result.structured_content["response_id"], RESPONSE_ID)
+        self.assertEqual(result.structured_content["citations"], [{"title": SOURCE_TITLE, "url": SOURCE_URL}])
+        self.assertEqual([block.uri for block in result.content if isinstance(block, ResourceLink)], [SOURCE_URL])
+
 
 def run_server_with_stub(request_log: Path, case: str):
     def fake_open(_opener, request, *args, **kwargs):
@@ -259,10 +294,28 @@ def run_server_with_stub(request_log: Path, case: str):
             ]
         elif case == "invalid_output":
             payload = SUCCESS_RESPONSE | {"output": {"escape": PRIVATE_ERROR}}
+        elif case == "wrong_model":
+            payload = SUCCESS_RESPONSE | {"model": "gpt-6.2-astra"}
+        elif case == "invalid_receipt":
+            payload = SUCCESS_RESPONSE | {"id": "resp_"}
+        elif case == "incomplete_search":
+            payload = deepcopy(SUCCESS_RESPONSE)
+            payload["output"][0]["status"] = "in_progress"
+        elif case in ("invalid_answer_text", "invalid_title", "normalized_url"):
+            payload = deepcopy(SUCCESS_RESPONSE)
+            content = payload["output"][1]["content"][0]
+            if case == "invalid_answer_text":
+                content["text"] = "合成回复\ud800"
+            elif case == "invalid_title":
+                content["annotations"][0]["title"] = "合成出处\ud800"
+            else:
+                payload["model"] = "gpt-6.2-astra-healthcare"
+                content["annotations"][0]["url"] = "  HTTPS://EXAMPLE.ORG/clinical-evidence  "
         body = PRIVATE_ERROR if case == "invalid_json" else json.dumps(payload)
         response = io.BytesIO(body.encode())
         response.headers = Message()
-        response.headers["x-request-id"] = REQUEST_ID
+        if case != "normalized_url":
+            response.headers["x-request-id"] = "req_" if case == "invalid_receipt" else REQUEST_ID
         return response
 
     # 只替换 Responses API 的 HTTP 传输，MCP 仍通过进程的 stdin/stdout 通信。
