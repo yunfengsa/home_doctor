@@ -1,0 +1,10 @@
+# 本机健康档案和密钥
+/private/
+.env
+.env.local
+
+# Python 本地环境和缓存
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
