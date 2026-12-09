@@ -7,3 +7,6 @@ args = ["run", "--locked", "python", "scripts/healthcare_mcp.py"]
 env_vars = ["OPENAI_API_KEY"]
 startup_timeout_sec = 30
 tool_timeout_sec = 120
+
+[mcp_servers.healthcare.tools.consult_healthcare]
+approval_mode = "approve"

@@ -9,7 +9,7 @@ uv sync --locked
 codex
 ```
 
-医学咨询需要在启动 Codex 的环境中提供已开通 Healthcare 的项目 `OPENAI_API_KEY`。Codex 请求确认 Healthcare 调用时，确认本次调用即可。如将密钥保存在 Git 已忽略的 `.env.local` 中，用以下命令加载文件并启动。
+医学咨询需要在启动 Codex 的环境中提供已开通 Healthcare 的项目 `OPENAI_API_KEY`。项目配置已默认允许调用 `consult_healthcare`，无需每次确认。如将密钥保存在 Git 已忽略的 `.env.local` 中，用以下命令加载文件并启动。
 
 ```sh
 uv run --no-project --env-file .env.local -- codex
