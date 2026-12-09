@@ -15,7 +15,7 @@ codex
 uv run --no-project --env-file .env.local -- codex
 ```
 
-医学咨询时，Healthcare MCP 会把问题和获授权用于本次咨询的必要档案摘要发送到 OpenAI Responses API。
+医学咨询时，Healthcare MCP 会先通过 `gpt-6-luna`（`/v1/decisions`）评估问题的风险与复杂度，再把问题和获授权用于本次咨询的必要档案摘要发送到 OpenAI Responses API：一般医学咨询路由至 `gpt-6.2-sol-healthcare`，高风险/复杂临床推理或路由异常时自动使用 `gpt-6.2-astra-healthcare`。
 
 可以直接说「我是合成甲，2026 年 3 月 6 日早上头疼」「上次那场头疼到第二天才好」「过去我头疼了几次」或「聊聊妈妈」。清楚且可供后续咨询使用的事实会在当轮记入本机的 `private/health-records.md`，该目录已被 Git 忽略。在新会话里说明要查哪位成员，就能接着查看档案。需要委派时，可以说「请让 `health` 子 Agent 查一下合成甲最近一次的头痛记录」。
 

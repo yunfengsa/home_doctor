@@ -186,7 +186,8 @@ class SlackWorkspaceAcceptance(unittest.IsolatedAsyncioTestCase):
             json.loads(part["text"]) for part in result["content"] if part.get("type") == "text"
         )
         self.assertEqual(data["status"], "ok")
-        self.assertEqual(data["model"], "gpt-6.2-astra-healthcare")
+        self.assertRegex(data["model"], r"^gpt-6\.2-(?:sol|astra)-healthcare(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$")
+        self.assertEqual(data["routing"]["router_model"], "gpt-6-luna")
         self.assertTrue(data["request_id"] or data["response_id"])
         self.assertTrue(any(citation["url"] in reply for citation in data["citations"]), reply)
 
