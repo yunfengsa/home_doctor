@@ -159,7 +159,11 @@ class CodexWorkspaceTests(unittest.TestCase):
         server = '"scripts/healthcare_mcp.py"'
         self.assertIn(server, settings)
         stub = '"tests/test_healthcare_mcp.py", "--stub-upstream", "synthetic-request.json", "http_error"'
-        config.write_text(settings.replace(server, stub), encoding="utf-8")
+        settings = settings.replace(server, stub) + (
+            "\n[mcp_servers.healthcare.tools.consult_healthcare]\n"
+            'approval_mode = "approve"\n'
+        )
+        config.write_text(settings, encoding="utf-8")
         self.environment["OPENAI_API_KEY"] = "synthetic-api-key"
 
         self.archive(
@@ -178,7 +182,8 @@ class CodexWorkspaceTests(unittest.TestCase):
             and item.get("tool") == "consult_healthcare"
         ]
         self.assertTrue(consultations, items)
-        result = consultations[-1]["result"]
+        result = consultations[-1].get("result")
+        self.assertIsInstance(result, dict, consultations[-1])
         data = result.get("structured_content")
         if data is None:
             data = next(
