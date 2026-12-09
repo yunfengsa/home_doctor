@@ -4,4 +4,4 @@
 
 - 在规格、任务和测试中使用术语表里的词。需要补充术语或记录已确认的重要决策时，使用 `domain-modeling`。
 - 建议与现有决策有冲突时，指出对应 ADR 和重新讨论的理由。
-- 涉及首版范围或验收时，读 [首版规格](../specs/family-health-v1.md)。
+- 涉及首版范围或验收时，读 [Codex 健康助手首版规格](../../.scratch/codex-health-assistant/spec.md)。
