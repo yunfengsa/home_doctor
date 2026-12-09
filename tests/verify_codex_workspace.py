@@ -51,6 +51,7 @@ class CodexWorkspaceTests(unittest.TestCase):
             "--trust",
             "-c", 'sandbox_mode="workspace-write"',
             "-c", 'approval_policy="never"',
+            "-c", 'model_reasoning_effort="low"',
         ])
         if thread is not None:
             command.append(thread)
@@ -76,7 +77,12 @@ class CodexWorkspaceTests(unittest.TestCase):
                     result = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if result.get("mode") == "count" and result.get("member") == member:
+                if (
+                    isinstance(result, dict)
+                    and type(result.get("count")) is int
+                    and result.get("mode") == "count"
+                    and result.get("member") == member
+                ):
                     return result
         self.fail(f"Codex 没有返回 {member} 的档案 CLI 次数结果。\n{events}")
 
