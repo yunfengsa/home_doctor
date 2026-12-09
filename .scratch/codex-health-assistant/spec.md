@@ -1,6 +1,6 @@
 # Codex 健康助手首版规格
 
-Status: ready-for-agent
+Status: resolved
 
 ## 问题陈述
 
@@ -75,4 +75,4 @@ Status: ready-for-agent
 
 [旧网页规格](../../docs/specs/family-health-v1.md)与[共享记录 ADR](../../docs/adr/0001-share-health-records-by-member.md)、[账号 ADR](../../docs/adr/0002-separate-accounts-from-family-members.md)和[App Server ADR](../../docs/adr/0003-use-codex-for-health-conversations.md)记录了网页阶段的决策。本任务采用已确认的 Codex 本地入口与自动记档规则。健康记录的成员归属、来源与更正沿用领域术语。 [术语表](../../GLOSSARY.md)
 
-Healthcare 实际调用与上下文用量待实现后的合成案例验证。
+已在真实 Codex 会话中完成合成档案、本地统计、上下文用量、Healthcare 调用及上游故障验证。 [验收记录](issues/03-codex-workspace.md)
